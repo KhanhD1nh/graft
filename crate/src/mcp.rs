@@ -1338,7 +1338,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{McpHost, PROTOCOL_VERSION, negotiate_protocol};
+    use super::{McpHost, PROTOCOL_VERSION, cap_task_wait, negotiate_protocol};
 
     #[tokio::test]
     async fn attached_session_follows_changed_persisted_workspace() {
