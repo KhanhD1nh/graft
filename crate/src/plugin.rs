@@ -250,7 +250,7 @@ pub fn compact_description(name: &str, fallback: &str) -> String {
             "Run a shell command. Long commands can run in the background and return a task id."
         }
         "get_task_output" => {
-            "Wait for or read background task ids. Each call waits at most ~200 s (longer timeout_ms is capped), then returns status; repeat while running. 0 is a snapshot."
+            "Wait for or read background task ids. Each call waits at most ~90 s (longer timeout_ms is capped), then returns status; repeat while running. 0 is a snapshot."
         }
         "kill_task" => "Terminate a background command by task id.",
         _ => return truncate_text(fallback, 360),
@@ -326,7 +326,7 @@ pub fn initialize_instructions(workspace: &str) -> String {
          the persisted default. Prefer batch_read for several known files and git_status/git_diff for read-only Git inspection. Reads auto-run. File edits are routine. \
          Shell/kill may confirm unless ChatGPT Apps → Graft → Never ask (or Always allow). \
          After edits, rerun the failing check. Long commands: run_terminal_cmd is_background=true, then \
-         get_task_output timeout_ms=200000 (one call waits up to ~200 s; repeat while status is running). Never self-detach with Start-Process, \
+         get_task_output timeout_ms=90000 (one call waits up to ~90 s; repeat while status is running). Never self-detach with Start-Process, \
          Win32_Process or log polling, and never end the turn only to say a task is still running. Use list_tasks to recover lost ids."
     )
 }
