@@ -785,11 +785,11 @@ impl McpHost {
     }
 }
 
-/// The ChatGPT tunnel drops a single tool call after roughly four minutes
-/// (measured 243 s), surfacing a bare internal error while the task runs on.
+/// The ChatGPT tunnel drops a single tool call that runs 111-120 s; ChatGPT
+/// retries once and reports a bare internal error at ~242 s while the task runs on.
 /// Clamp each wait below that so every call returns a real `running` status;
 /// the model simply calls again. The task itself is never time-limited.
-const MAX_TASK_WAIT_MS: u64 = 200_000;
+const MAX_TASK_WAIT_MS: u64 = 90_000;
 
 fn cap_task_wait(mut arguments: Value) -> Value {
     if let Some(wait) = arguments.get("timeout_ms").and_then(Value::as_u64)
@@ -1503,7 +1503,7 @@ mod tests {
 
     #[test]
     fn task_waits_are_capped_below_the_tunnel_call_limit() {
-        assert_eq!(cap_task_wait(json!({ "timeout_ms": 3_600_000 }))["timeout_ms"], 200_000);
+        assert_eq!(cap_task_wait(json!({ "timeout_ms": 3_600_000 }))["timeout_ms"], 90_000);
         assert_eq!(cap_task_wait(json!({ "timeout_ms": 5_000 }))["timeout_ms"], 5_000);
         assert_eq!(cap_task_wait(json!({ "timeout_ms": 0 }))["timeout_ms"], 0);
         assert!(cap_task_wait(json!({ "task_ids": ["a"] })).get("timeout_ms").is_none());

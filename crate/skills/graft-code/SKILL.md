@@ -40,7 +40,7 @@ Use `is_background: true` for builds, tests, servers, or anything that may excee
 The foreground `timeout` (max 300000 ms) is only a kill deadline. Background tasks have no time limit and outlive the turn, the chat and reconnects.
 
 1. Start: `run_terminal_cmd` with `is_background: true`. Keep the returned `task_id`.
-2. Wait: `get_task_output` with `task_ids: [id]` and `timeout_ms: 200000`. One call waits up to ~200 s (larger values are capped, because the ChatGPT tunnel drops a call after ~4 min) and returns as soon as the task ends. Several ids wait for all.
+2. Wait: `get_task_output` with `task_ids: [id]` and `timeout_ms: 90000`. One call waits up to ~90 s (larger values are capped, because the ChatGPT tunnel drops a call that runs about 2 minutes) and returns as soon as the task ends. Several ids wait for all.
 3. Still `running`? Call `get_task_output` again. Do not end the turn just to report "still running".
 4. Report only final results: status, exit code, the decisive output lines.
 
