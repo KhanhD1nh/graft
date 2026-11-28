@@ -45,6 +45,26 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install protobuf
 
+      # xai-grok-tools' build.rs downloads ripgrep 15.0.0 once, with no retry;
+      # one transient network error failed the arm64 release. Fetch the same
+      # official tarball with retries and hand the binary to build.rs.
+      - name: Prefetch bundled ripgrep (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          case "$(uname -s)-$(uname -m)" in
+            Darwin-arm64) triple=aarch64-apple-darwin ;;
+            Darwin-x86_64) triple=x86_64-apple-darwin ;;
+            Linux-x86_64) triple=x86_64-unknown-linux-musl ;;
+            *) echo "no prefetch for $(uname -sm)"; exit 0 ;;
+          esac
+          name="ripgrep-15.0.0-$triple"
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 \
+            "https://github.com/BurntSushi/ripgrep/releases/download/15.0.0/$name.tar.gz" -o "$RUNNER_TEMP/rg.tgz"
+          tar -xzf "$RUNNER_TEMP/rg.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/rg" --version | head -1 | grep -q 'ripgrep 15.0.0'
+          echo "GROK_TOOLS_BUNDLE_RG_PATH=$RUNNER_TEMP/$name/rg" >> "$GITHUB_ENV"
+
       - name: Install protoc (Windows)
         if: runner.os == 'Windows'
         uses: arduino/setup-protoc@v3
