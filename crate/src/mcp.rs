@@ -630,6 +630,11 @@ impl McpHost {
                 Err(error) => Ok(tool_error(error)),
             };
         }
+        let arguments = if name == "get_task_output" {
+            cap_task_wait(arguments)
+        } else {
+            arguments
+        };
         let call_id = format!("mcp-{}", self.call_seq.fetch_add(1, Ordering::Relaxed));
         let bridge = self
             .bridge(session)
@@ -778,6 +783,21 @@ impl McpHost {
             "isError": successes == 0 && failures > 0
         }))
     }
+}
+
+/// The ChatGPT tunnel drops a single tool call after roughly four minutes
+/// (measured 243 s), surfacing a bare internal error while the task runs on.
+/// Clamp each wait below that so every call returns a real `running` status;
+/// the model simply calls again. The task itself is never time-limited.
+const MAX_TASK_WAIT_MS: u64 = 200_000;
+
+fn cap_task_wait(mut arguments: Value) -> Value {
+    if let Some(wait) = arguments.get("timeout_ms").and_then(Value::as_u64)
+        && wait > MAX_TASK_WAIT_MS
+    {
+        arguments["timeout_ms"] = json!(MAX_TASK_WAIT_MS);
+    }
+    arguments
 }
 
 fn batch_read_schema() -> Value {
@@ -1318,7 +1338,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{McpHost, PROTOCOL_VERSION, negotiate_protocol};
+    use super::{McpHost, PROTOCOL_VERSION, cap_task_wait, negotiate_protocol};
 
     #[tokio::test]
     async fn attached_session_follows_changed_persisted_workspace() {
@@ -1479,6 +1499,14 @@ mod tests {
                 json!({ "name": "kill_task", "arguments": { "task_id": task_id } }),
             )
             .await;
+    }
+
+    #[test]
+    fn task_waits_are_capped_below_the_tunnel_call_limit() {
+        assert_eq!(cap_task_wait(json!({ "timeout_ms": 3_600_000 }))["timeout_ms"], 200_000);
+        assert_eq!(cap_task_wait(json!({ "timeout_ms": 5_000 }))["timeout_ms"], 5_000);
+        assert_eq!(cap_task_wait(json!({ "timeout_ms": 0 }))["timeout_ms"], 0);
+        assert!(cap_task_wait(json!({ "task_ids": ["a"] })).get("timeout_ms").is_none());
     }
 
     #[tokio::test]
