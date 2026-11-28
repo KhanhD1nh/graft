@@ -94,6 +94,15 @@ pub fn face(name: &str) -> Face {
             idempotent: true,
             open_world: false,
         },
+        "list_tasks" => Face {
+            title: "Background tasks",
+            invoking: "Listing tasks…",
+            invoked: "Tasks listed",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
         "lsp" => Face {
             title: "Code intelligence",
             invoking: "Querying code intelligence…",
@@ -240,7 +249,9 @@ pub fn compact_description(name: &str, fallback: &str) -> String {
         "run_terminal_cmd" => {
             "Run a shell command. Long commands can run in the background and return a task id."
         }
-        "get_task_output" => "Read status/output for one or more background command task ids.",
+        "get_task_output" => {
+            "Wait for or read background task ids. timeout_ms up to 3600000 blocks until done; 0 is a snapshot. Repeat while running."
+        }
         "kill_task" => "Terminate a background command by task id.",
         _ => return truncate_text(fallback, 360),
     };
@@ -314,7 +325,9 @@ pub fn initialize_instructions(workspace: &str) -> String {
          stateful session (absolute, ~/…, or name under ~/Dev); use persist=true for stateless/reconnecting clients. `graft use` changes \
          the persisted default. Prefer batch_read for several known files and git_status/git_diff for read-only Git inspection. Reads auto-run. File edits are routine. \
          Shell/kill may confirm unless ChatGPT Apps → Graft → Never ask (or Always allow). \
-         After edits, rerun the failing check. Long commands: background + get_task_output."
+         After edits, rerun the failing check. Long commands: run_terminal_cmd is_background=true, then \
+         get_task_output timeout_ms=3600000 (waits up to 1 h; repeat while running). Never self-detach with Start-Process, \
+         Win32_Process or log polling, and never end the turn only to say a task is still running. Use list_tasks to recover lost ids."
     )
 }
 

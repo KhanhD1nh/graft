@@ -276,6 +276,57 @@ fn session_context(
     }
 }
 
+/// Every stateless MCP request creates a session folder that nothing removes.
+/// Delete folders untouched for `max_age`. Runs at startup, before any task of
+/// this process exists, so only logs of previous processes are affected.
+pub fn prune_session_dirs(max_age: std::time::Duration) -> usize {
+    let root = std::env::temp_dir().join(APP).join("sessions");
+    prune_dirs_older_than(&root, max_age)
+}
+
+fn prune_dirs_older_than(root: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let newest = newest_mtime(&path).unwrap_or_else(|| meta.modified().unwrap_or(now));
+        if now.duration_since(newest).is_ok_and(|age| age > max_age)
+            && std::fs::remove_dir_all(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// A task log keeps growing while its folder mtime stays at creation time, so
+/// judge age by the newest entry inside. Layout is `<session>/terminal/*.log`,
+/// so two levels below the session folder are enough.
+fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    fn walk(dir: &Path, levels: u8, newest: &mut Option<std::time::SystemTime>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if let Ok(modified) = meta.modified() {
+                *newest = Some(newest.map_or(modified, |n| n.max(modified)));
+            }
+            if meta.is_dir() && levels > 1 {
+                walk(&entry.path(), levels - 1, newest);
+            }
+        }
+    }
+    let mut newest = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+    walk(dir, 2, &mut newest);
+    newest
+}
+
 fn session_folder_name(owner_session_id: &str) -> String {
     let mut out = String::with_capacity(owner_session_id.len().min(96));
     for c in owner_session_id.chars().take(96) {
@@ -501,4 +552,72 @@ pub async fn build_bridge(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::{newest_mtime, prune_dirs_older_than};
+    use std::time::{Duration, SystemTime};
+
+    /// Set mtime on a file or directory. Windows needs a writable handle with
+    /// FILE_FLAG_BACKUP_SEMANTICS for directories; Unix uses a read handle.
+    fn backdate(path: &std::path::Path, age: Duration) {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x0200_0000)
+                .open(path)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    fn session(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let dir = root.join(name).join("terminal");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("t.log");
+        std::fs::write(&log, "x").unwrap();
+        log
+    }
+
+    #[test]
+    fn age_is_the_newest_entry_two_levels_down() {
+        let root = std::env::temp_dir().join(format!("graft-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log = session(&root, "s");
+        let ten_days = Duration::from_secs(10 * 86_400);
+        backdate(&log, ten_days);
+        backdate(&root.join("s/terminal"), ten_days);
+        backdate(&root.join("s"), ten_days);
+        let age = SystemTime::now().duration_since(newest_mtime(&root.join("s")).unwrap()).unwrap();
+        assert!(age > Duration::from_secs(9 * 86_400), "backdated session looks fresh: {age:?}");
+        // A long-running task keeps writing its log: the session is young again.
+        std::fs::write(&log, "more").unwrap();
+        let age = SystemTime::now().duration_since(newest_mtime(&root.join("s")).unwrap()).unwrap();
+        assert!(age < Duration::from_secs(60), "active log not seen: {age:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_removes_old_sessions_and_keeps_active_ones() {
+        let root = std::env::temp_dir().join(format!("graft-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ten_days = Duration::from_secs(10 * 86_400);
+        let old = session(&root, "old");
+        backdate(&old, ten_days);
+        backdate(&root.join("old/terminal"), ten_days);
+        backdate(&root.join("old"), ten_days);
+        let active = session(&root, "active");
+        backdate(&root.join("active/terminal"), ten_days);
+        backdate(&root.join("active"), ten_days);
+        let removed = prune_dirs_older_than(&root, Duration::from_secs(3 * 86_400));
+        assert_eq!(removed, 1);
+        assert!(!root.join("old").exists(), "old session kept");
+        assert!(active.exists(), "active session log deleted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -17,6 +17,7 @@ use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 use xai_grok_tools::bridge::ToolBridge;
 use xai_grok_tools::computer::local::LocalTerminalBackend;
+use xai_grok_tools::computer::types::TerminalBackend;
 use xai_grok_tools::types::output::{ReadFileOutput, ToolOutput, ToolRunResult};
 
 use crate::host;
@@ -321,6 +322,8 @@ impl McpHost {
     }
 
     pub async fn serve_http(self: Arc<Self>, addr: SocketAddr) -> Result<(), String> {
+        // ponytail: startup-only sweep; add a periodic sweep if a server runs for weeks.
+        tokio::task::spawn_blocking(|| host::prune_session_dirs(Duration::from_secs(3 * 24 * 60 * 60)));
         let warm = Arc::clone(&self);
         tokio::spawn(async move {
             if let Err((_, e, _)) = warm.bridge_tool_descriptors(&warm.default).await {
@@ -490,6 +493,20 @@ impl McpHost {
             "Return a read-only Git diff or diff stat without invoking a shell.",
             crate::git_tools::diff_schema(),
         ));
+        tools.push(plugin::tool_descriptor(
+            "list_tasks",
+            "List background tasks (running and recent) across all sessions, to recover task ids after a reconnect or new chat.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "running_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Only tasks that are still running."
+                    }
+                }
+            }),
+        ));
         tools.push(crate::browser::tool_definition());
         Ok(json!({ "tools": tools }))
     }
@@ -585,6 +602,13 @@ impl McpHost {
                 Err(error) => Ok(tool_error(error)),
             };
         }
+        if name == "list_tasks" {
+            let running_only = arguments
+                .get("running_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return Ok(self.list_tasks_result(running_only).await);
+        }
         if name == "browser" {
             let cwd = self.workspace(session);
             return match crate::browser::run(&arguments, &cwd).await {
@@ -615,6 +639,63 @@ impl McpHost {
             Ok(result) => Ok(bridge_result_to_mcp(result)),
             Err(e) => Ok(tool_error(e.to_string())),
         }
+    }
+
+    /// Tasks live in the process-wide terminal backend, not in an MCP session,
+    /// so ids survive stateless calls, reconnects and new chats.
+    async fn list_tasks_result(&self, running_only: bool) -> Value {
+        let mut tasks = self.terminal_backend.list_tasks().await;
+        tasks.retain(|t| !running_only || !t.completed);
+        tasks.sort_by(|a, b| b.start_time.cmp(&a.start_time));
+        let entries: Vec<Value> = tasks
+            .iter()
+            .map(|t| {
+                let status = if !t.completed {
+                    "running"
+                } else if t.explicitly_killed {
+                    "cancelled"
+                } else if t.exit_code == Some(0) {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                let started = t
+                    .start_time
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                json!({
+                    "task_id": t.task_id,
+                    "status": status,
+                    "exit_code": t.exit_code,
+                    "started_unix": started,
+                    "command": t.display_command.as_deref().unwrap_or(&t.command),
+                    "description": t.description,
+                    "output_file": t.output_file.display().to_string(),
+                })
+            })
+            .collect();
+        let text = if entries.is_empty() {
+            "No background tasks.".to_string()
+        } else {
+            entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{} {} {}",
+                        e["task_id"].as_str().unwrap_or(""),
+                        e["status"].as_str().unwrap_or(""),
+                        e["command"].as_str().unwrap_or("").chars().take(120).collect::<String>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": { "tasks": entries },
+            "isError": false
+        })
     }
 
     async fn batch_read(
@@ -1348,5 +1429,68 @@ mod tests {
             text.contains("graft-background-regression"),
             "background task output was not retrievable: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn list_tasks_recovers_ids_from_another_session() {
+        let host = McpHost::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        #[cfg(windows)]
+        let command = "powershell -NoProfile -Command \"Start-Sleep -Seconds 5\"";
+        #[cfg(not(windows))]
+        let command = "sleep 5";
+        let launch = host
+            .tools_call(
+                &host.stateless_session_state(),
+                json!({
+                    "name": "run_terminal_cmd",
+                    "arguments": {
+                        "command": command,
+                        "description": "list_tasks regression",
+                        "is_background": true,
+                        "timeout": 0
+                    }
+                }),
+            )
+            .await
+            .expect("launch should produce a result");
+        let task_id = find_string_field(&launch, "task_id")
+            .expect("launch result should include task_id")
+            .to_string();
+
+        let listed = host
+            .tools_call(
+                &host.stateless_session_state(),
+                json!({ "name": "list_tasks", "arguments": { "running_only": true } }),
+            )
+            .await
+            .expect("list_tasks should produce a result");
+        let tasks = listed["structuredContent"]["tasks"]
+            .as_array()
+            .expect("structured task list");
+        let entry = tasks
+            .iter()
+            .find(|t| t["task_id"] == task_id.as_str())
+            .unwrap_or_else(|| panic!("task {task_id} missing from {listed}"));
+        assert_eq!(entry["status"], "running");
+
+        let _ = host
+            .tools_call(
+                &host.stateless_session_state(),
+                json!({ "name": "kill_task", "arguments": { "task_id": task_id } }),
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn tools_list_exposes_list_tasks_as_read_only() {
+        let host = McpHost::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let list = host.debug_list().await.expect("tools/list");
+        let tool = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "list_tasks")
+            .expect("list_tasks advertised");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
 }
