@@ -34,6 +34,8 @@ const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_HTTP_SESSIONS: usize = 256;
 const BATCH_READ_LIMIT: usize = 12;
+/// Optional argument accepted by every tool except the workspace tools.
+const WORKSPACE_ARG: &str = "workspace";
 const BATCH_TEXT_LIMIT: usize = 40_000;
 
 fn negotiate_protocol(requested: Option<&str>) -> &'static str {
@@ -63,6 +65,22 @@ pub struct McpHost {
     last_session_sweep: Mutex<Instant>,
     tool_descriptors: Mutex<Option<Vec<Value>>>,
     call_seq: AtomicU64,
+    /// Non-persisted set_workspace choices keyed by ChatGPT's anonymized
+    /// per-conversation `_meta["openai/session"]`. ChatGPT opens a fresh MCP
+    /// session per call, so the MCP session cannot carry this state.
+    conversations: std::sync::Mutex<HashMap<String, (PathBuf, Instant)>>,
+}
+
+const CONVERSATION_META: &str = "openai/session";
+const MAX_CONVERSATIONS: usize = 512;
+
+fn conversation_key(params: &Value) -> Option<String> {
+    params
+        .pointer("/_meta")
+        .and_then(|m| m.get(CONVERSATION_META))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(str::to_owned)
 }
 
 impl McpHost {
@@ -81,7 +99,31 @@ impl McpHost {
             last_session_sweep: Mutex::new(Instant::now()),
             tool_descriptors: Mutex::new(None),
             call_seq: AtomicU64::new(1),
+            conversations: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    fn remember_conversation(&self, key: &str, cwd: PathBuf) {
+        let mut map = self.conversations.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        map.retain(|_, (_, at)| now.duration_since(*at) < SESSION_TTL);
+        if map.len() >= MAX_CONVERSATIONS && !map.contains_key(key) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key.to_owned(), (cwd, now));
+    }
+
+    fn conversation_workspace(&self, key: &str) -> Option<PathBuf> {
+        let mut map = self.conversations.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = map.get_mut(key)?;
+        if Instant::now().duration_since(entry.1) >= SESSION_TTL {
+            map.remove(key);
+            return None;
+        }
+        entry.1 = Instant::now();
+        Some(entry.0.clone())
     }
 
     pub async fn debug_list(&self) -> Result<Value, String> {
@@ -232,6 +274,22 @@ impl McpHost {
         let mut cache = session.cached.lock().await;
         *cache = None;
         Ok(cwd)
+    }
+
+    /// A throwaway session fixed to `raw`. Reuses the caller's session id so
+    /// background tasks stay owned by the same MCP session.
+    fn pinned_session(&self, session: &SessionState, raw: &str) -> Result<SessionState, String> {
+        let path = host::resolve_project(raw)?;
+        let cwd = dunce::canonicalize(&path).map_err(|e| format!("canonicalize: {e}"))?;
+        if !cwd.is_dir() {
+            return Err(format!("{} is not a directory", cwd.display()));
+        }
+        Ok(SessionState {
+            id: session.id.clone(),
+            workspace: RwLock::new(cwd),
+            follow_persisted_workspace: AtomicBool::new(false),
+            cached: Mutex::new(None),
+        })
     }
 
     fn fresh_session_state(&self, id: String) -> Arc<SessionState> {
@@ -514,8 +572,62 @@ impl McpHost {
     async fn tools_call(
         &self,
         session: &SessionState,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, (i64, String, Value)> {
+        // ChatGPT reaches Graft through stateless requests, so a set_workspace
+        // switch does not survive to the next call. A per-call `workspace`
+        // argument pins that one call to a repository without touching the
+        // persisted default or other parallel chats.
+        let conversation = conversation_key(&params);
+        let call_name = params.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        let pinned = params
+            .get_mut("arguments")
+            .and_then(Value::as_object_mut)
+            .and_then(|args| args.remove(WORKSPACE_ARG));
+        // set_workspace(persist=false) in a ChatGPT conversation: remember it
+        // for that conversation instead of a per-call MCP session that is
+        // discarded immediately.
+        if call_name == "set_workspace"
+            && let Some(key) = conversation.as_deref()
+        {
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let persist = args.get("persist").and_then(Value::as_bool).unwrap_or(false);
+            if !persist && let Some(raw) = args.get("path").and_then(Value::as_str) {
+                let scoped = match self.pinned_session(session, raw) {
+                    Ok(scoped) => scoped,
+                    Err(e) => return Ok(tool_error(e)),
+                };
+                let cwd = self.workspace(&scoped);
+                host::remember_workspace(&cwd);
+                self.remember_conversation(key, cwd.clone());
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": format!("workspace switched for this ChatGPT conversation: {}", cwd.display()) }],
+                    "structuredContent": { "workspace": cwd.display().to_string(), "persisted": false, "scope": "conversation" },
+                    "isError": false
+                }));
+            }
+        }
+        let pinned = pinned.or_else(|| {
+            (call_name != "set_workspace")
+                .then(|| conversation.as_deref().and_then(|k| self.conversation_workspace(k)))
+                .flatten()
+                .map(|p| Value::String(p.display().to_string()))
+        });
+        if let Some(raw) = pinned {
+            let Some(raw) = raw.as_str().filter(|s| !s.trim().is_empty()) else {
+                return Ok(tool_error(format!("{WORKSPACE_ARG} must be a non-empty path")));
+            };
+            let scoped = match self.pinned_session(session, raw) {
+                Ok(scoped) => scoped,
+                Err(e) => return Ok(tool_error(e)),
+            };
+            // The scoped session already fixes the workspace: drop the
+            // conversation key so the nested call cannot re-resolve or recurse.
+            if let Some(meta) = params.get_mut("_meta").and_then(Value::as_object_mut) {
+                meta.remove(CONVERSATION_META);
+            }
+            return Box::pin(self.tools_call(&scoped, params)).await;
+        }
         let name = params.get("name").and_then(Value::as_str).ok_or((
             -32602,
             "tools/call requires name".into(),
@@ -1507,6 +1619,94 @@ mod tests {
         assert_eq!(cap_task_wait(json!({ "timeout_ms": 5_000 }))["timeout_ms"], 5_000);
         assert_eq!(cap_task_wait(json!({ "timeout_ms": 0 }))["timeout_ms"], 0);
         assert!(cap_task_wait(json!({ "task_ids": ["a"] })).get("timeout_ms").is_none());
+    }
+
+    fn temp_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("graft-ws-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker.txt"), tag).unwrap();
+        dunce::canonicalize(&dir).unwrap()
+    }
+
+    async fn read_marker(host: &McpHost, args: Value, meta: Value) -> String {
+        let out = host
+            .tools_call(
+                &host.stateless_session_state(),
+                json!({ "name": "read_file", "arguments": args, "_meta": meta }),
+            )
+            .await
+            .expect("read_file result");
+        out.to_string()
+    }
+
+    #[tokio::test]
+    async fn per_call_workspace_scopes_one_call_only() {
+        let host = McpHost::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let a = temp_repo("per-call-a");
+        let text = read_marker(
+            &host,
+            json!({ "target_file": "marker.txt", "workspace": a.display().to_string() }),
+            json!({}),
+        )
+        .await;
+        assert!(text.contains("per-call-a"), "pinned call did not use its workspace: {text}");
+        let default = read_marker(&host, json!({ "target_file": "marker.txt" }), json!({})).await;
+        assert!(!default.contains("per-call-a"), "per-call workspace leaked into a later call: {default}");
+        let _ = std::fs::remove_dir_all(&a);
+    }
+
+    #[tokio::test]
+    async fn set_workspace_is_remembered_per_chatgpt_conversation() {
+        let host = McpHost::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let (a, b) = (temp_repo("conv-a"), temp_repo("conv-b"));
+        for (key, dir) in [("chat-a", &a), ("chat-b", &b)] {
+            let r = host
+                .tools_call(
+                    &host.stateless_session_state(),
+                    json!({
+                        "name": "set_workspace",
+                        "arguments": { "path": dir.display().to_string(), "persist": false },
+                        "_meta": { "openai/session": key }
+                    }),
+                )
+                .await
+                .expect("set_workspace");
+            assert_eq!(r["structuredContent"]["scope"], "conversation");
+        }
+        // Each new stateless request from the same conversation stays in its repo.
+        let in_a = read_marker(&host, json!({ "target_file": "marker.txt" }), json!({ "openai/session": "chat-a" })).await;
+        let in_b = read_marker(&host, json!({ "target_file": "marker.txt" }), json!({ "openai/session": "chat-b" })).await;
+        assert!(in_a.contains("conv-a") && !in_a.contains("conv-b"), "chat-a drifted: {in_a}");
+        assert!(in_b.contains("conv-b") && !in_b.contains("conv-a"), "chat-b drifted: {in_b}");
+        // A conversation with no switch keeps the persisted default.
+        let other = read_marker(&host, json!({ "target_file": "marker.txt" }), json!({ "openai/session": "chat-c" })).await;
+        assert!(!other.contains("conv-a") && !other.contains("conv-b"), "unswitched chat inherited a switch: {other}");
+        // An explicit per-call workspace still wins over the conversation choice.
+        let explicit = read_marker(
+            &host,
+            json!({ "target_file": "marker.txt", "workspace": b.display().to_string() }),
+            json!({ "openai/session": "chat-a" }),
+        )
+        .await;
+        assert!(explicit.contains("conv-b"), "per-call workspace did not override: {explicit}");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[tokio::test]
+    async fn tools_list_advertises_optional_workspace_argument() {
+        let host = McpHost::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let list = host.debug_list().await.expect("tools/list");
+        let tools = list["tools"].as_array().unwrap();
+        for name in ["run_terminal_cmd", "read_file", "git_status", "browser"] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} missing"));
+            assert!(t["inputSchema"]["properties"]["workspace"].is_object(), "{name} lacks workspace arg");
+        }
+        for name in ["workspace_info", "set_workspace", "list_tasks"] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert!(t["inputSchema"]["properties"].get("workspace").is_none(), "{name} should not take workspace");
+        }
     }
 
     #[tokio::test]

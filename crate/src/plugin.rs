@@ -272,6 +272,22 @@ fn compact_schema(name: &str, mut value: Value) -> Value {
             }),
         );
     }
+    // Every repository tool accepts an optional per-call workspace. The two
+    // workspace tools manage the session default themselves.
+    if !matches!(name, "workspace_info" | "set_workspace" | "list_tasks")
+        && let Some(properties) = value
+            .as_object_mut()
+            .map(|o| o.entry("properties").or_insert_with(|| json!({})))
+            .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "workspace".into(),
+            json!({
+                "type": "string",
+                "description": "Optional repository for this call only (absolute path, ~/…, or folder name). Use it when working in a git worktree or when several chats share Graft; it does not change the saved default."
+            }),
+        );
+    }
     compact_schema_value(&mut value);
     value
 }
